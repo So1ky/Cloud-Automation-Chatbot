@@ -12,6 +12,8 @@ data:
   KAKAO_REDIRECT_URI: "https://cloudinfra.help/api/user/oauth/kakao/callback"
   # HTTPS 배포이므로 인증 쿠키에 Secure 플래그 부여 (로컬 http 개발은 기본값 false)
   COOKIE_SECURE: "true"
+  # 마이그레이션은 migrate-job.yaml(Argo Sync hook)이 backend 롤아웃 전에 한 번만 수행
+  RUN_MIGRATIONS_ON_STARTUP: "false"
   # 로컬 .env와 동일한 에이전트별 모델 구성 (RAG 등 부가 작업은 기본값 gpt-4o-mini)
   AI_MODEL_DESIGN: "gpt-5.6-luna"
   AI_MODEL_DEVELOP: "gpt-5.6-luna"

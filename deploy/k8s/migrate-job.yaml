@@ -1,0 +1,44 @@
+# Alembic 마이그레이션 — backend replicas 2에서 파드마다 기동 시 마이그레이션하면 경합하므로 분리.
+# Sync hook + wave 1: postgres(wave 0)가 healthy해진 뒤 실행되고, 성공(exit 0)해야 backend(wave 2)가 롤아웃된다.
+# PreSync를 쓰지 않는 이유: PreSync는 Application의 모든 리소스보다 먼저 돌아 신규 설치 시 postgres가 없다.
+# hook은 매 sync마다 다시 실행된다 — `alembic upgrade head`는 멱등이라 안전.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: backend-migrate
+  namespace: cac
+  annotations:
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/sync-wave: "1"
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 600
+  template:
+    spec:
+      restartPolicy: Never
+      initContainers:
+        - name: wait-for-postgres
+          image: postgres:17-alpine # backend.yaml과 같은 대기 방식
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - until pg_isready -h postgres -p 5432; do echo "postgres 대기 중..."; sleep 3; done
+      containers:
+        - name: migrate
+          # 태그는 kustomization.yaml images가 backend와 같은 값으로 치환 — 새 코드의 마이그레이션이 적용됨
+          image: 509149464672.dkr.ecr.ap-northeast-2.amazonaws.com/cloud-automation-chatbot/backend:0.1.2
+          imagePullPolicy: IfNotPresent
+          command: ["alembic", "upgrade", "head"]
+          envFrom:
+            - secretRef:
+                name: cac-secrets
+            - configMapRef:
+                name: cac-config
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi

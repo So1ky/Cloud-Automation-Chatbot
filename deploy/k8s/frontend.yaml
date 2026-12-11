@@ -26,6 +26,17 @@ spec:
       labels:
         app: frontend
     spec:
+      # 워커 2대에 하나씩 — 2026-12-12 실측 시 두 파드가 모두 worker-2에 있어 노드 장애 = 화면 전체 다운이었다.
+      # backend와 같은 이유로 preferred(분산 불가 시에도 기동은 되게).
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: frontend
       containers:
         - name: frontend
           image: 509149464672.dkr.ecr.ap-northeast-2.amazonaws.com/cloud-automation-chatbot/frontend:0.1.0

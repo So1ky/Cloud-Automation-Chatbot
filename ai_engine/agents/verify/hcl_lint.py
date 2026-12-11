@@ -23,6 +23,7 @@ code_lint가 "명세 컴포넌트가 코드에 있는가"를 보는 데 비해, 
     R14 API Gateway → Lambda 호출 권한(aws_lambda_permission)의 source_arn이 접미사 없는 execution_arn
         → 실제 호출자 ARN(…/stage/route, …/authorizers/id)과 매치되지 않아 403
     R15 WebSocket API의 스테이지 이름이 "$default" → HTTP API 전용이라 apply 실패
+    R16 ElastiCache 복제 그룹이 multi_az_enabled = true인데 서브넷 그룹의 서브넷이 1개 → 다중 AZ 불성립
 """
 
 from __future__ import annotations
@@ -577,6 +578,36 @@ def _websocket_default_stage(blocks) -> List[dict]:
     return issues
 
 
+def _elasticache_multi_az(blocks) -> List[dict]:
+    """R16: multi_az_enabled 복제 그룹의 서브넷 그룹이 서브넷 1개(단일 AZ)면 다중 AZ가 성립하지 않는다.
+
+    설계 스키마의 cache.subnet이 단수라 개발 에이전트가 그 하나만 서브넷 그룹에 넣는 일이 있다.
+    subnet_ids가 리터럴 리스트가 아니면(var/splat) 개수를 알 수 없어 판정하지 않는다.
+    """
+    subnet_counts = {}
+    for addr, text in blocks:
+        if not addr.startswith("resource.aws_elasticache_subnet_group."):
+            continue
+        m = re.search(r"\bsubnet_ids\s*=\s*\[([^\]]*)\]", text)
+        if m and "[*]" not in m.group(1):
+            subnet_counts[addr.split(".")[-1]] = len([s for s in m.group(1).split(",") if s.strip()])
+    issues = []
+    for addr, text in blocks:
+        if not addr.startswith("resource.aws_elasticache_replication_group."):
+            continue
+        if not _attr_true(text, "multi_az_enabled"):
+            continue
+        sg = re.search(r"\bsubnet_group_name\s*=\s*aws_elasticache_subnet_group\.(\w+)\.name\b", text)
+        if sg and subnet_counts.get(sg.group(1), 2) < 2:
+            issues.append(_issue(
+                f"{addr}는 multi_az_enabled = true인데 서브넷 그룹 aws_elasticache_subnet_group.{sg.group(1)}에 "
+                f"서브넷이 1개뿐이라 복제본을 다른 AZ에 둘 수 없습니다 (다중 AZ 장애 조치 불성립).",
+                f"aws_elasticache_subnet_group.{sg.group(1)}의 subnet_ids에 서로 다른 AZ의 프라이빗 서브넷을 "
+                f"2개 이상 넣으세요.",
+                category="architecture"))
+    return issues
+
+
 def lint_hcl(terraform_files: Dict[str, str]) -> List[dict]:
     """리소스 내부 설정 결함 목록 (전부 critical/develop)."""
     if not terraform_files:
@@ -586,4 +617,5 @@ def lint_hcl(terraform_files: Dict[str, str]) -> List[dict]:
             + _sqs_lambda(blocks) + _security_groups(blocks) + _vpc_endpoints(blocks)
             + _ecs_pass_role(blocks) + _cloudtrail(blocks) + _sns_kms_alarms(blocks)
             + _eventbridge_kms(blocks) + _cognito_api_auth(blocks)
-            + _apigw_lambda_permission(blocks) + _websocket_default_stage(blocks))
+            + _apigw_lambda_permission(blocks) + _websocket_default_stage(blocks)
+            + _elasticache_multi_az(blocks))

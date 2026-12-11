@@ -7,10 +7,14 @@ locals {
   #
   # 디스크를 차등 배분하는 이유: control-plane은 워크로드를 받지 않고,
   # 워커는 backend 이미지(2.93GB)를 받아둘 공간이 필요하다. EBS는 꺼도 과금된다.
+  #
+  # 워커만 t3.large인 이유(2026-12): backend replicas 2(HA)에 backend 실측 피크 1.5Gi(무거운 챗,
+  # terraform/infracost 하위 프로세스 포함)를 requests로 잡으면 4GB 워커에는 들어가지 않는다.
+  # 인스턴스 타입 변경은 stop/start로 제자리 적용 — 재구축·kubeadm 재가입 없음.
   nodes = {
-    "control-plane" = { private_ip = "10.0.1.10", disk_gb = 15 }
-    "worker-1"      = { private_ip = "10.0.1.11", disk_gb = 25 }
-    "worker-2"      = { private_ip = "10.0.1.12", disk_gb = 25 }
+    "control-plane" = { private_ip = "10.0.1.10", disk_gb = 15, instance_type = var.instance_type }
+    "worker-1"      = { private_ip = "10.0.1.11", disk_gb = 25, instance_type = var.worker_instance_type }
+    "worker-2"      = { private_ip = "10.0.1.12", disk_gb = 25, instance_type = var.worker_instance_type }
   }
 }
 
@@ -18,7 +22,7 @@ resource "aws_instance" "node" {
   for_each = local.nodes
 
   ami           = var.ami_id
-  instance_type = var.instance_type
+  instance_type = each.value.instance_type
   subnet_id     = aws_subnet.public.id
   private_ip    = each.value.private_ip
 
