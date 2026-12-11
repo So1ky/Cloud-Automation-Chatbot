@@ -16,6 +16,6 @@ resources:
   - cert-manager.yaml
 images:
   - name: 509149464672.dkr.ecr.ap-northeast-2.amazonaws.com/cloud-automation-chatbot/backend
-    newTag: main-c7cdc2a
+    newTag: main-1e8781d
   - name: 509149464672.dkr.ecr.ap-northeast-2.amazonaws.com/cloud-automation-chatbot/frontend
     newTag: main-c7cdc2a
