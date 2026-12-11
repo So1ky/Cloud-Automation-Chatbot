@@ -1,16 +1,26 @@
+import asyncio
+import json
+import logging
+import time
 from typing import List, Optional
-import threading
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-import logging
 from backend.database.config import get_db, SessionLocal
 from backend.service.chat_stream import ChatStream
-from backend.database.models import ChatHistory
+from backend.database.models import ChatGenerationJob, ChatHistory
+from backend.service.chat_jobs import (
+    release_job_slot,
+    reserve_job_slot,
+    submit_reserved_job,
+)
 from backend.schema.chat_schema import (
     ChatHistoryItemResponse,
+    ChatGenerationJobResponse,
     ChatHistoryResponse,
     ChatRequest,
     ChatResponse,
@@ -132,12 +142,101 @@ async def stream_chat(
     user_id = previous.user_id if previous else (current_user.id if current_user else None)
     # 의존성으로 받은 DB 세션은 작업 스레드와 공유하지 않고 조회 트랜잭션을 종료한다.
     db.rollback()
+
+    idempotency_key = req.request_id or str(uuid4())
+    existing = (
+        db.query(ChatGenerationJob)
+        .filter(ChatGenerationJob.idempotency_key == idempotency_key)
+        .first()
+    )
+    if existing is not None:
+        if existing.user_id != user_id:
+            raise HTTPException(status_code=403, detail="이 생성 작업을 조회할 권한이 없습니다.")
+        if existing.requirements != req.requirements or existing.conversation_id != req.conversation_id:
+            raise HTTPException(status_code=409, detail="같은 request_id로 다른 요청을 보낼 수 없습니다.")
+        job_id = existing.id
+        db.rollback()
+        return StreamingResponse(
+            _job_events(job_id), media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
+        )
+
+    if not reserve_job_slot():
+        raise HTTPException(
+            status_code=429,
+            detail="현재 생성 요청이 많습니다. 잠시 후 다시 시도해 주세요.",
+            headers={"Retry-After": "10"},
+        )
+
+    job_id = str(uuid4())
+    job = ChatGenerationJob(
+        id=job_id,
+        idempotency_key=idempotency_key,
+        user_id=user_id,
+        requirements=req.requirements,
+        conversation_id=req.conversation_id,
+        status="queued",
+        stage="queued",
+        message="생성 작업 대기 중",
+    )
+    try:
+        db.add(job)
+        db.commit()
+    except IntegrityError:
+        release_job_slot()
+        db.rollback()
+        existing = (
+            db.query(ChatGenerationJob)
+            .filter(ChatGenerationJob.idempotency_key == idempotency_key)
+            .first()
+        )
+        if existing is None:
+            raise HTTPException(status_code=503, detail="작업을 등록하지 못했습니다. 다시 시도해 주세요.")
+        if existing.user_id != user_id:
+            raise HTTPException(status_code=403, detail="이 생성 작업을 조회할 권한이 없습니다.")
+        if existing.requirements != req.requirements or existing.conversation_id != req.conversation_id:
+            raise HTTPException(status_code=409, detail="같은 request_id로 다른 요청을 보낼 수 없습니다.")
+        job_id = existing.id
+        db.rollback()
+        return StreamingResponse(
+            _job_events(job_id), media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
+        )
+    except Exception:
+        release_job_slot()
+        db.rollback()
+        raise
+
     stream = ChatStream()
+    stream.emit("job", {"job_id": job_id})
+    stream.progress("queued", "생성 작업 대기 중")
+
+    def update_job(status: str, stage: str, message: str, error_status: int | None = None,
+                   chat_id: int | None = None):
+        with SessionLocal() as session:
+            job_record = session.get(ChatGenerationJob, job_id)
+            if job_record is None:
+                return
+            job_record.status = status
+            job_record.stage = stage
+            job_record.message = message
+            job_record.error_status = error_status
+            if chat_id is not None:
+                job_record.chat_id = chat_id
+            session.commit()
+
+    def progress(stage: str, message: str):
+        try:
+            update_job("running", stage, message)
+        except Exception:
+            logger.exception("Failed to persist chat job progress")
+        stream.progress(stage, message)
 
     def work():
         try:
-            result = design(req, previous_yaml=previous_yaml, on_progress=stream.progress)
-            stream.progress("diagram", "다이어그램 생성 중")
+            update_job("running", "design", "아키텍처 설계 중")
+            result = design(req, previous_yaml=previous_yaml, on_progress=progress)
+            progress("diagram", "다이어그램 생성 중")
             image = None
             warning = None
             try:
@@ -145,7 +244,7 @@ async def stream_chat(
             except Exception:
                 logger.exception("Diagram generation failed")
                 warning = "다이어그램 생성에 실패했습니다. AI 결과는 저장되었습니다."
-            stream.progress("save", "결과 저장 중")
+            progress("save", "결과 저장 중")
             with SessionLocal() as session:
                 chat = ChatHistory(
                     user_id=user_id, conversation_id=req.conversation_id,
@@ -165,22 +264,136 @@ async def stream_chat(
                            "terraform_code": result.terraform_files,
                            "validation_summary": result.validation_summary,
                            "cost_estimate": result.cost_estimate}
+                job_record = session.get(ChatGenerationJob, job_id)
+                job_record.status = "completed"
+                job_record.stage = "completed"
+                job_record.message = "생성이 완료되었습니다."
+                job_record.chat_id = chat.id
                 session.commit()
             stream.emit("done", payload)
         except HTTPException as e:
             # design()이 변환한 400/502/504는 상태 코드와 한국어 detail을 그대로 전달한다
             # (프론트 toUserMessage()의 상태 코드 계약 유지)
+            try:
+                update_job("failed", "failed", str(e.detail), e.status_code)
+            except Exception:
+                logger.exception("Failed to update chat job status")
             stream.emit("error", {"status": e.status_code, "message": e.detail})
-        except Exception:
+        except Exception as e:
             logger.exception("Streaming chat failed")
+            try:
+                update_job("failed", "failed", "요청 처리에 실패했습니다.", 500)
+            except Exception:
+                logger.exception("Failed to update chat job status")
             stream.emit("error", {"status": 500, "message": "요청 처리에 실패했습니다. 잠시 후 다시 시도해 주세요."})
 
-    # 기존 동기 파이프라인은 강제로 취소할 수 없다. 연결이 끊겨도 이미 과금된 결과는
-    # 끝까지 저장하고, 닫힌 스트림으로의 전송만 ChatStream이 무시한다.
-    threading.Thread(target=work, daemon=True).start()
+    try:
+        submit_reserved_job(work)
+    except Exception:
+        logger.exception("Failed to submit chat generation job")
+        update_job("failed", "failed", "생성 작업을 시작하지 못했습니다.", 503)
+        stream.emit("error", {"status": 503, "message": "생성 작업을 시작하지 못했습니다. 다시 시도해 주세요."})
+
     return StreamingResponse(stream.events(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache, no-transform",
                                       "X-Accel-Buffering": "no"})
+
+
+async def _job_events(job_id: str):
+    """중복 요청은 DB에 저장된 진행 상태를 따라가며 기존 작업 결과를 돌려준다."""
+    yield ": connected\n\n"
+    yield f"event: job\ndata: {json.dumps({'job_id': job_id}, ensure_ascii=False)}\n\n"
+    previous_state = None
+    last_heartbeat = time.monotonic()
+    while True:
+        with SessionLocal() as session:
+            job = session.get(ChatGenerationJob, job_id)
+            if job is None:
+                yield f"event: error\ndata: {json.dumps({'status': 404, 'message': '생성 작업을 찾을 수 없습니다.'}, ensure_ascii=False)}\n\n"
+                return
+            result = _chat_result(session.get(ChatHistory, job.chat_id)) if job.status == "completed" else None
+            state = (job.status, job.stage, job.message, job.error_status, result)
+
+        if (state[1], state[2]) != previous_state:
+            previous_state = (state[1], state[2])
+            if state[0] not in ("completed", "failed"):
+                payload = {"job_id": job_id, "stage": state[1], "message": state[2]}
+                yield f"event: progress\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+        if state[0] == "completed":
+            yield f"event: done\ndata: {json.dumps(state[4] or {}, ensure_ascii=False)}\n\n"
+            return
+        if state[0] == "failed":
+            payload = {"status": state[3] or 500, "message": state[2]}
+            yield f"event: error\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            return
+        if time.monotonic() - last_heartbeat >= 15:
+            yield ": heartbeat\n\n"
+            last_heartbeat = time.monotonic()
+        await asyncio.sleep(1)
+
+
+@router.get("/jobs/{job_id}", response_model=ChatGenerationJobResponse)
+def get_chat_generation_job(
+    job_id: str,
+    db: Session = Depends(get_db),
+    current_user=Depends(user_service.get_current_user_optional),
+):
+    job = db.query(ChatGenerationJob).filter(ChatGenerationJob.id == job_id).first()
+    if job is None:
+        raise HTTPException(status_code=404, detail="생성 작업을 찾을 수 없습니다.")
+    if job.user_id is not None and (current_user is None or job.user_id != current_user.id):
+        raise HTTPException(status_code=403, detail="이 생성 작업을 조회할 권한이 없습니다.")
+    return _job_response(db, job)
+
+
+@router.get("/jobs/by-request/{request_id}", response_model=ChatGenerationJobResponse)
+def get_chat_generation_job_by_request(
+    request_id: str,
+    db: Session = Depends(get_db),
+    current_user=Depends(user_service.get_current_user_optional),
+):
+    job = (
+        db.query(ChatGenerationJob)
+        .filter(ChatGenerationJob.idempotency_key == request_id)
+        .first()
+    )
+    if job is None:
+        raise HTTPException(status_code=404, detail="생성 작업을 찾을 수 없습니다.")
+    if job.user_id is not None and (current_user is None or job.user_id != current_user.id):
+        raise HTTPException(status_code=403, detail="이 생성 작업을 조회할 권한이 없습니다.")
+    return _job_response(db, job)
+
+
+def _chat_result(chat: ChatHistory | None) -> dict | None:
+    if chat is None:
+        return None
+    warning = chat.response_message if chat.response_message != "성공적으로 생성되었습니다." else None
+    return {
+        "chat_id": chat.id,
+        "conversation_id": chat.conversation_id,
+        "message": chat.response_message,
+        "warning": warning,
+        "status": "success",
+        "image_url": chat.image_url,
+        "terraform_code": chat.terraform_code,
+        "validation_summary": chat.validation_summary,
+        "cost_estimate": chat.cost_estimate,
+    }
+
+
+def _job_response(db: Session, job: ChatGenerationJob) -> dict:
+    return {
+        "id": job.id,
+        "status": job.status,
+        "stage": job.stage,
+        "message": job.message,
+        "chat_id": job.chat_id,
+        "result": _chat_result(db.get(ChatHistory, job.chat_id)) if job.chat_id else None,
+        "error_status": job.error_status,
+        "created_at": job.created_at,
+        "updated_at": job.updated_at,
+    }
 
 
 @router.get("/history", response_model=List[ChatHistoryItemResponse])
