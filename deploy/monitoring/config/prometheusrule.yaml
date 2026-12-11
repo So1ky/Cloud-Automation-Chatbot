@@ -1,4 +1,4 @@
-# 우리 알림 규칙 8개 — 설계 스펙 §6. severity=critical은 즉시, warning은 1시간 묶음(alertmanagerconfig.yaml).
+# 우리 알림 규칙 9개 — 설계 스펙 §6. severity=critical은 즉시, warning은 1시간 묶음(alertmanagerconfig.yaml).
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -38,6 +38,18 @@ spec:
             severity: critical
           annotations:
             summary: "backend Deployment 가용 replica 0 (2분 이상)"
+        - alert: LLMCallFailing
+          # 15분간 LLM 실패가 1건 이상이고 성공 이하가 아님 — 크레딧 소진(2026-12-11 429)·키 만료·제공사 장애.
+          # for 없음: 크레딧 소진은 챗 1번 = 실패 1건으로 끝난다. 정상 트래픽 중 간헐 타임아웃은 성공이 더 많아 무발화.
+          # 0 사전 초기화(ai_engine/metrics.py) 덕분에 첫 실패도 increase()에 잡힌다.
+          expr: |
+            sum(increase(cac_llm_calls_total{outcome="error"}[15m])) > 0
+              and sum(increase(cac_llm_calls_total{outcome="error"}[15m]))
+               >= sum(increase(cac_llm_calls_total{outcome="success"}[15m]))
+          labels:
+            severity: critical
+          annotations:
+            summary: "LLM 호출 15분간 실패가 성공 이상 — 크레딧·API 키·제공사 장애 확인"
     - name: cac.gateway
       rules:
         - alert: EnvoyHighErrorRate

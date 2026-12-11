@@ -1,0 +1,82 @@
+{
+  "uid": "cac-pipeline",
+  "title": "CAC / 파이프라인·LLM",
+  "tags": ["cac"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "time": {"from": "now-7d", "to": "now"},
+  "refresh": "1m",
+  "panels": [
+    {
+      "id": 1, "type": "stat", "title": "1회차 통과율 (기간)",
+      "gridPos": {"x": 0, "y": 0, "w": 6, "h": 5},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "percentunit", "decimals": 0}},
+      "targets": [{"refId": "A",
+        "expr": "sum(increase(cac_pipeline_runs_total{result=\"passed\", retries=\"0\"}[$__range])) / sum(increase(cac_pipeline_runs_total[$__range]))"}]
+    },
+    {
+      "id": 2, "type": "stat", "title": "최종 통과율 (기간)",
+      "gridPos": {"x": 6, "y": 0, "w": 6, "h": 5},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "percentunit", "decimals": 0}},
+      "targets": [{"refId": "A",
+        "expr": "sum(increase(cac_pipeline_runs_total{result=\"passed\"}[$__range])) / sum(increase(cac_pipeline_runs_total[$__range]))"}]
+    },
+    {
+      "id": 3, "type": "stat", "title": "파이프라인 실행 수 (기간)",
+      "gridPos": {"x": 12, "y": 0, "w": 6, "h": 5},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"decimals": 0}},
+      "targets": [{"refId": "A", "expr": "sum(increase(cac_pipeline_runs_total[$__range]))"}]
+    },
+    {
+      "id": 4, "type": "stat", "title": "LLM 실패 (기간)",
+      "gridPos": {"x": 18, "y": 0, "w": 6, "h": 5},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"decimals": 0, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "red", "value": 1}]}}},
+      "targets": [{"refId": "A", "expr": "sum(increase(cac_llm_calls_total{outcome=\"error\"}[$__range]))"}]
+    },
+    {
+      "id": 5, "type": "bargauge", "title": "단계별 평균 소요 시간 (기간)",
+      "gridPos": {"x": 0, "y": 5, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "s"}},
+      "options": {"orientation": "horizontal"},
+      "targets": [{"refId": "A", "legendFormat": "{{stage}}", "instant": true,
+        "expr": "sum by (stage) (increase(cac_pipeline_stage_duration_seconds_sum[$__range])) / sum by (stage) (increase(cac_pipeline_stage_duration_seconds_count[$__range]))"}]
+    },
+    {
+      "id": 6, "type": "timeseries", "title": "단계별 p95 소요 시간 (1h 창)",
+      "gridPos": {"x": 12, "y": 5, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "s"}},
+      "targets": [{"refId": "A", "legendFormat": "{{stage}}",
+        "expr": "histogram_quantile(0.95, sum by (le, stage) (increase(cac_pipeline_stage_duration_seconds_bucket[1h])))"}]
+    },
+    {
+      "id": 7, "type": "timeseries", "title": "파이프라인 결과 (1h 창)",
+      "gridPos": {"x": 0, "y": 13, "w": 8, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"decimals": 0}},
+      "targets": [{"refId": "A", "legendFormat": "{{result}} (재시도 {{retries}})",
+        "expr": "sum by (result, retries) (increase(cac_pipeline_runs_total[1h])) > 0"}]
+    },
+    {
+      "id": 8, "type": "timeseries", "title": "agent별 LLM 호출 (1h 창)",
+      "gridPos": {"x": 8, "y": 13, "w": 8, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"decimals": 0}},
+      "targets": [{"refId": "A", "legendFormat": "{{agent}} {{outcome}}",
+        "expr": "sum by (agent, outcome) (increase(cac_llm_calls_total[1h])) > 0"}]
+    },
+    {
+      "id": 9, "type": "timeseries", "title": "agent별 토큰 (1h 창)",
+      "gridPos": {"x": 16, "y": 13, "w": 8, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short"}},
+      "targets": [{"refId": "A", "legendFormat": "{{agent}} {{type}}",
+        "expr": "sum by (agent, type) (increase(cac_llm_tokens_total[1h])) > 0"}]
+    }
+  ]
+}
