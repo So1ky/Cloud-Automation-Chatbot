@@ -13,7 +13,9 @@ addresses. Do not report anything the checklist does not cover, except under ite
    "develop", list each missing component.
 2. Spec placement — ECS/EKS/EC2/RDS/OpenSearch in the PRIVATE subnets the spec names, ALB in
    the subnets the spec names, NAT Gateway in a public subnet, Lambda with subnets: null stays
-   outside the VPC, no VPC for a fully-serverless design. Code deviates from the YAML →
+   outside the VPC, no VPC for a fully-serverless design. The YAML cache entry names a single
+   `subnet` only as a placement hint — an aws_elasticache_subnet_group with 2+ private subnets
+   in different AZs is REQUIRED, never a deviation. Code deviates from the YAML →
    critical/"develop"; the YAML itself is wrong → critical/"design".
 3. References — every resource, variable, data source and local that is referenced exists;
    no dependency cycle; outputs reference existing resources. Broken → critical/"develop".

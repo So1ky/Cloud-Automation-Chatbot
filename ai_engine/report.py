@@ -28,6 +28,9 @@ SUMMARY_PROMPT = """당신은 클라우드 인프라 컨설턴트입니다. AI�
    - 사용자가 무엇을 하면 되는지 구체적 행동 한 가지
 4. 비용 정보가 있으면 "## 예상 비용" 섹션에 월 예상 비용과 비용의 대부분을 차지하는
    리소스 2~3개를 언급. 절감 팁이 있으면 한 줄 덧붙이기.
+   비용 1위 리소스는 components(과금 구성요소)로 금액이 어디서 나오는지 한 문장으로 풀어 쓸 것
+   (예: "대부분은 인스턴스 사용 시간 약 $341이고, 스토리지 500GB가 약 $70"). 구성요소 이름에
+   "Extended support"처럼 부가 요금이 있으면 반드시 그 항목과 금액을 언급할 것.
    usage_based_only가 true이면(총액 1달러 미만) "월 예상 비용이 0달러"라거나 "비용이 발생하는
    리소스가 없다"고 쓰지 말 것 — 금액 대신 "고정 비용은 없고 사용량에 따라 과금되는 구성"이라고 쓰고,
    Lambda·API Gateway·DynamoDB 온디맨드·S3처럼 요청 수·실행 시간·저장 용량에 비례해 과금된다고 설명할 것.
@@ -156,7 +159,12 @@ def _fallback_summary(digest: dict) -> str:
             try:
                 lines.append(f"- {res['name']}: ${float(res['monthly_cost']):,.2f}/월")
             except (TypeError, ValueError, KeyError):
-                pass
+                continue
+            for comp in res.get("components") or []:
+                try:
+                    lines.append(f"  - {comp['name']}: ${float(comp['monthly_cost']):,.2f}")
+                except (TypeError, ValueError, KeyError):
+                    pass
 
     return "\n".join(lines)
 

@@ -129,6 +129,22 @@ def _infracost_skip(reason: str) -> dict:
             "potential_yearly_savings": None, "resources": [], "finops_issues": []}
 
 
+def _cost_components(resource: dict, prefix: str = "") -> list:
+    """scan 결과 리소스 하나의 과금 구성요소(하위 리소스 포함)를 평탄화한다."""
+    out = []
+    for c in resource.get("cost_components") or []:
+        try:
+            cost = float(c.get("total_monthly_cost") or 0)
+        except ValueError:
+            continue
+        if cost > 0:
+            out.append({"name": prefix + (c.get("name") or ""), "quantity": c.get("quantity"),
+                        "unit": c.get("unit"), "monthly_cost": c.get("total_monthly_cost")})
+    for sub in resource.get("subresources") or []:
+        out += _cost_components(sub, prefix + f"{sub.get('name')} / ")
+    return out
+
+
 def run_infracost(terraform_files: dict, usage: Optional[dict] = None) -> dict:
     """Infracost(v2)로 월간 예상 비용과 FinOps 정책 위반을 분석한다. 미설치/미설정 시 skip.
 
@@ -140,7 +156,8 @@ def run_infracost(terraform_files: dict, usage: Optional[dict] = None) -> dict:
           "skipped": bool, "reason": str|None,
           "total_monthly_cost": str|None, "currency": str,
           "potential_yearly_savings": str|None,
-          "resources": [{"name", "monthly_cost"}],          # 비용 내림차순
+          "resources": [{"name", "monthly_cost", "components"}],  # 비용 내림차순, components는 금액 상위 3개
+                                                                    # [{"name", "quantity", "unit", "monthly_cost"}]
           "finops_issues": [{"policy", "message", "resources"}],  # 실패한 정책만
         }
     """
@@ -202,6 +219,14 @@ def run_infracost(terraform_files: dict, usage: Optional[dict] = None) -> dict:
                         "resources": [r.get("name") if isinstance(r, dict) else str(r) for r in failing][:5],
                     })
 
+        # 리소스별 과금 구성요소 (예: RDS 인스턴스 시간 vs 스토리지 vs Extended Support) — 설명문용
+        components = {}
+        for project in data.get("projects", []):
+            for res in project.get("resources") or []:
+                comps = sorted(_cost_components(res), key=lambda c: float(c["monthly_cost"]), reverse=True)
+                if comps:
+                    components[res.get("name")] = comps[:3]
+
         # 2. inspect: 리소스별 월비용 (실패해도 총비용은 반환)
         resources = []
         try:
@@ -213,9 +238,11 @@ def run_infracost(terraform_files: dict, usage: Optional[dict] = None) -> dict:
                 for row in json.loads(inspect.stdout):
                     cost = row.get("cost")
                     if cost and float(cost) > 0:
+                        name = (row.get("columns") or {}).get("resource")
                         resources.append({
-                            "name": (row.get("columns") or {}).get("resource"),
+                            "name": name,
                             "monthly_cost": cost,
+                            "components": components.get(name, []),
                         })
                 resources.sort(key=lambda r: float(r["monthly_cost"]), reverse=True)
         except (subprocess.TimeoutExpired, json.JSONDecodeError, ValueError):
