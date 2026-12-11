@@ -35,7 +35,7 @@ export async function consumeSSE(
 }
 
 export async function streamChat(
-  request: { requirements: string; conversation_id: number | null },
+  request: { requirements: string; conversation_id: number | null; request_id: string },
   onEvent: (event: string, data: Record<string, unknown>) => void,
   signal?: AbortSignal,
 ) {
@@ -81,4 +81,45 @@ export async function streamChat(
     clearTimeout(timer);
     signal?.removeEventListener("abort", abort);
   }
+}
+
+export async function waitForChatJob(
+  requestId: string,
+  onProgress: (message: string) => void,
+): Promise<Record<string, unknown> | null> {
+  const deadline = Date.now() + 600000;
+  while (Date.now() < deadline) {
+    let response: Response;
+    try {
+      response = await fetch(
+        `${API_BASE}/api/chat/jobs/by-request/${encodeURIComponent(requestId)}`,
+        { credentials: "include", headers: { Accept: "application/json" } },
+      );
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      continue;
+    }
+
+    if (response.status === 404) return null;
+    if (!response.ok) {
+      const payload = await response.json().catch(() => null);
+      const detail = typeof payload?.detail === "string" ? payload.detail : null;
+      throw new ApiError("http", detail || "작업 상태를 조회하지 못했습니다.", response.status, detail);
+    }
+
+    const job = await response.json() as {
+      status: string;
+      message?: string;
+      result?: Record<string, unknown> | null;
+      error_status?: number | null;
+    };
+    onProgress(job.message || "생성 작업 상태를 확인하는 중");
+    if (job.status === "completed") return job.result || {};
+    if (job.status === "failed") {
+      const status = job.error_status || 500;
+      throw new ApiError("http", job.message || "요청 처리에 실패했습니다.", status, job.message || null);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+  throw new ApiError("timeout", "작업 상태 확인 시간이 초과되었습니다. 같은 요청으로 다시 확인해 주세요.");
 }
