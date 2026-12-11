@@ -1,6 +1,10 @@
 """실제 모델 호출 없이 Prometheus 지표 계측을 검증한다 (실행: .venv/bin/python -m unittest ai_engine.test_metrics -v)."""
+import importlib.util
 import os
+import sys
+import types
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
@@ -69,6 +73,94 @@ class LLMMetricsHandlerTests(unittest.TestCase):
             llm = get_llm("verify")
         handlers = [cb for cb in (llm.callbacks or []) if isinstance(cb, LLMMetricsHandler)]
         self.assertEqual([h.agent for h in handlers], ["verify"])
+
+
+class PipelineMetricsTests(unittest.TestCase):
+    """stub 노드로 실제 LangGraph 경로를 돌려 단계 시간·실행 결과 지표를 확인한다."""
+
+    def _load_graph(self, verify_passes_on: int | None, design_raises: bool = False):
+        """verify_passes_on: 몇 번째 검증에서 통과할지(0=1회차). None이면 계속 실패."""
+        import langgraph.graph  # noqa: F401 — 모듈 교체 중 재초기화 방지 (기존 test_pipeline_progress 패턴)
+
+        def design(state):
+            if design_raises:
+                raise RuntimeError("설계 LLM 실패")
+            return {"yaml_output": "architecture: {name: t}", "rag_context": "ctx"}
+
+        def develop(state):
+            return {"terraform_files": {"main.tf": ""}}
+
+        def verify(state):
+            retry = state.get("retry_count", 0)
+            passed = verify_passes_on is not None and retry >= verify_passes_on
+            # 실제 verify와 같은 규칙: 실패할 때만 retry_count +1
+            return {"validation_passed": passed, "retry_count": retry + (0 if passed else 1),
+                    "fix_target": "develop", "validation_report": {}}
+
+        modules = {}
+        for name, attr, fn in [
+            ("ai_engine.agents.design.agent", "design_node", design),
+            ("ai_engine.agents.develop.agent", "develop_node", develop),
+            ("ai_engine.agents.verify.agent", "verify_node", verify),
+            ("ai_engine.report", "generate_user_summary", lambda *a, **k: "summary"),
+        ]:
+            module = types.ModuleType(name)
+            setattr(module, attr, fn)
+            modules[name] = module
+        spec = importlib.util.spec_from_file_location(
+            "metrics_graph_test", Path(__file__).parent / "graph.py"
+        )
+        graph = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, modules):
+            spec.loader.exec_module(graph)
+        return graph, modules
+
+    def test_first_pass_records_stages_and_result(self):
+        graph, modules = self._load_graph(verify_passes_on=0)
+        stages = ("design", "develop", "verify", "summary")
+        before = {s: sample("cac_pipeline_stage_duration_seconds_count", stage=s) for s in stages}
+        runs_before = sample("cac_pipeline_runs_total", result="passed", retries="0")
+        total_before = sample("cac_pipeline_duration_seconds_count")
+        with patch.dict(sys.modules, modules):
+            graph.run_pipeline("req")
+        for s in stages:
+            self.assertEqual(sample("cac_pipeline_stage_duration_seconds_count", stage=s) - before[s], 1, s)
+        self.assertEqual(sample("cac_pipeline_runs_total", result="passed", retries="0") - runs_before, 1)
+        self.assertEqual(sample("cac_pipeline_duration_seconds_count") - total_before, 1)
+
+    def test_retry_exhausted_counts_failed_with_retries(self):
+        graph, modules = self._load_graph(verify_passes_on=None)
+        retries = str(graph.MAX_HEAL_RETRIES + 1)
+        verify_before = sample("cac_pipeline_stage_duration_seconds_count", stage="verify")
+        before = sample("cac_pipeline_runs_total", result="failed", retries=retries)
+        with patch.dict(sys.modules, modules):
+            result = graph.run_pipeline("req")
+        self.assertFalse(result["validation_passed"])
+        self.assertEqual(sample("cac_pipeline_runs_total", result="failed", retries=retries) - before, 1)
+        self.assertEqual(
+            sample("cac_pipeline_stage_duration_seconds_count", stage="verify") - verify_before,
+            graph.MAX_HEAL_RETRIES + 1,
+        )
+
+    def test_exception_counts_error_and_propagates(self):
+        graph, modules = self._load_graph(verify_passes_on=0, design_raises=True)
+        before = sample("cac_pipeline_runs_total", result="error", retries="-")
+        design_before = sample("cac_pipeline_stage_duration_seconds_count", stage="design")
+        total_before = sample("cac_pipeline_duration_seconds_count")
+        with patch.dict(sys.modules, modules), self.assertRaises(RuntimeError):
+            graph.run_pipeline("req")
+        self.assertEqual(sample("cac_pipeline_runs_total", result="error", retries="-") - before, 1)
+        # 실패한 단계와 전체 시간도 기록된다
+        self.assertEqual(sample("cac_pipeline_stage_duration_seconds_count", stage="design") - design_before, 1)
+        self.assertEqual(sample("cac_pipeline_duration_seconds_count") - total_before, 1)
+
+    def test_run_labels_are_preinitialized(self):
+        graph, _ = self._load_graph(verify_passes_on=0)
+        for r in range(graph.MAX_HEAL_RETRIES + 1):
+            self.assertIsNotNone(REGISTRY.get_sample_value("cac_pipeline_runs_total", {"result": "passed", "retries": str(r)}))
+        self.assertIsNotNone(REGISTRY.get_sample_value(
+            "cac_pipeline_runs_total", {"result": "failed", "retries": str(graph.MAX_HEAL_RETRIES + 1)}))
+        self.assertIsNotNone(REGISTRY.get_sample_value("cac_pipeline_runs_total", {"result": "error", "retries": "-"}))
 
 
 if __name__ == "__main__":

@@ -22,12 +22,19 @@ from langgraph.graph import END, START, StateGraph
 from ai_engine.agents.design.agent import design_node
 from ai_engine.agents.develop.agent import develop_node
 from ai_engine.agents.verify.agent import verify_node
+from ai_engine.metrics import PIPELINE_DURATION, PIPELINE_RUNS, STAGE_DURATION
 from ai_engine.state.graph_state import GraphState
 
 logger = logging.getLogger(__name__)
 
 # Self-Healing 최대 재시도 횟수 (초과 시 마지막 결과와 리포트를 그대로 반환)
 MAX_HEAL_RETRIES = int(os.environ.get("AI_MAX_HEAL_RETRIES", "2"))
+
+# 실행 결과 라벨 조합을 0으로 미리 생성 (increase()가 새 시계열의 첫 증가를 못 보는 문제)
+for _retries in range(MAX_HEAL_RETRIES + 1):
+    PIPELINE_RUNS.labels("passed", str(_retries))
+PIPELINE_RUNS.labels("failed", str(MAX_HEAL_RETRIES + 1))
+PIPELINE_RUNS.labels("error", "-")
 
 
 def _initial_state(**overrides) -> GraphState:
@@ -113,7 +120,8 @@ def _progress_node(node, stage: str, message: str):
         emit = config.get("configurable", {}).get("on_progress")
         retry = state.get("retry_count", 0)
         _emit_progress(emit, stage, f"{message} (수정 {retry}회차)" if retry else message)
-        return node(state)
+        with STAGE_DURATION.labels(stage).time():  # 예외로 끝나도 기록
+            return node(state)
     return run
 
 
@@ -187,6 +195,7 @@ def _architecture_name(yaml_text: str | None) -> str | None:
         return None
 
 
+@PIPELINE_DURATION.time()
 def run_pipeline(
     user_requirements: str,
     previous_yaml: str | None = None,
@@ -201,12 +210,19 @@ def run_pipeline(
 
     # 재귀 한도: 노드 수(3) × (1 + 최대 재시도) + 여유
     recursion_limit = 3 * (MAX_HEAL_RETRIES + 1) + 5
-    result = _pipeline_app.invoke(
-        _initial_state(
-            user_requirements=user_requirements, previous_yaml=previous_yaml or ""
-        ),
-        config={"recursion_limit": recursion_limit, "configurable": {"on_progress": on_progress}},
-    )
+    try:
+        result = _pipeline_app.invoke(
+            _initial_state(
+                user_requirements=user_requirements, previous_yaml=previous_yaml or ""
+            ),
+            config={"recursion_limit": recursion_limit, "configurable": {"on_progress": on_progress}},
+        )
+    except Exception:
+        PIPELINE_RUNS.labels("error", "-").inc()
+        raise
+    PIPELINE_RUNS.labels(
+        "passed" if result["validation_passed"] else "failed", str(result["retry_count"])
+    ).inc()
 
     # 검증 결과를 사용자용 설명문으로 변환 (다이어그램·코드와 함께 사용자에게 전달)
     print("[리포트] 사용자용 검증 설명문 생성 중...")
@@ -215,12 +231,13 @@ def run_pipeline(
     # 리포트에 이전 설계를 넘기지 않는다 — 넘기면 무관한 두 YAML로 "변경 사항"을 지어낸다
     if previous_yaml and _architecture_name(previous_yaml) != _architecture_name(result["yaml_output"]):
         previous_yaml = None
-    validation_summary = generate_user_summary(
-        result["validation_report"],
-        result["validation_passed"],
-        previous_yaml=previous_yaml,
-        yaml_output=result["yaml_output"],
-    )
+    with STAGE_DURATION.labels("summary").time():
+        validation_summary = generate_user_summary(
+            result["validation_report"],
+            result["validation_passed"],
+            previous_yaml=previous_yaml,
+            yaml_output=result["yaml_output"],
+        )
 
     return {
         "yaml_output": result["yaml_output"],
