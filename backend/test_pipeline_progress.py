@@ -13,6 +13,8 @@ class PipelineProgressTests(unittest.TestCase):
     def setUpClass(cls):
         # 임시 모듈 교체로 재초기화되지 않도록 네이티브 의존성을 미리 불러온다.
         import langgraph.graph
+        # patch.dict 안에서 처음 import되면 블록 종료 시 sys.modules에서 지워져 재등록(DuplicateTimeseries) — 미리 로드
+        import ai_engine.metrics  # noqa: F401
         import langsmith.run_helpers
 
         def design(state):

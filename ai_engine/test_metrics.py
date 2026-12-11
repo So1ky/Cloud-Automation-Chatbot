@@ -80,6 +80,8 @@ class PipelineMetricsTests(unittest.TestCase):
 
     def _load_graph(self, verify_passes_on: int | None, design_raises: bool = False):
         """verify_passes_on: 몇 번째 검증에서 통과할지(0=1회차). None이면 계속 실패."""
+        # patch.dict 안에서 처음 import되면 블록 종료 시 sys.modules에서 지워져 재등록(DuplicateTimeseries) — 미리 로드
+        import ai_engine.metrics  # noqa: F401
         import langgraph.graph  # noqa: F401 — 모듈 교체 중 재초기화 방지 (기존 test_pipeline_progress 패턴)
 
         def design(state):

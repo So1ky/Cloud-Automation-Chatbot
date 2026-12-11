@@ -34,7 +34,7 @@
       "id": 4, "type": "stat", "title": "LLM 실패 (기간)",
       "gridPos": {"x": 18, "y": 0, "w": 6, "h": 5},
       "datasource": {"type": "prometheus", "uid": "prometheus"},
-      "fieldConfig": {"defaults": {"decimals": 0, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "red", "value": 1}]}}},
+      "fieldConfig": {"defaults": {"decimals": 0, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "red", "value": 0.5}]}}},
       "targets": [{"refId": "A", "expr": "sum(increase(cac_llm_calls_total{outcome=\"error\"}[$__range]))"}]
     },
     {
