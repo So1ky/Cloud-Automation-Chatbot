@@ -25,6 +25,8 @@ from langchain_core.runnables import RunnableLambda
 from langchain_openai import ChatOpenAI
 from pydantic import ValidationError
 
+from ai_engine.metrics import LLMMetricsHandler
+
 DEFAULT_MODEL = "gpt-4o-mini"
 
 # reasoning 모델 판별용 접두사 (temperature 미지원, reasoning_effort 지원)
@@ -143,7 +145,8 @@ def get_llm(agent: str, temperature: float = 0.0) -> BaseChatModel:
     model = os.environ.get(f"AI_MODEL_{agent.upper()}", DEFAULT_MODEL)
 
     # 요청이 무한정 매달리지 않도록 타임아웃/재시도 상한 (호출 1회 최대 ~5분)
-    common = {"timeout": 120, "max_retries": 2}
+    # callbacks: 호출 수·실패·토큰을 Prometheus 지표로 기록 (ai_engine/metrics.py)
+    common = {"timeout": 120, "max_retries": 2, "callbacks": [LLMMetricsHandler(agent)]}
 
     if model.startswith(_CLAUDE_PREFIX):
         effort = get_reasoning_effort(agent)

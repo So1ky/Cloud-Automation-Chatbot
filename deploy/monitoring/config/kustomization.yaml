@@ -16,6 +16,9 @@ configMapGenerator:
   - name: grafana-dashboard-app-overview
     files:
       - dashboards/app-overview.json
+  - name: grafana-dashboard-pipeline
+    files:
+      - dashboards/pipeline.json
 generatorOptions:
   disableNameSuffixHash: true
   labels:

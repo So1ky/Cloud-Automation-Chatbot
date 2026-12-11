@@ -1,8 +1,9 @@
 from dotenv import load_dotenv
 load_dotenv()
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 from contextlib import asynccontextmanager
@@ -99,6 +100,12 @@ app.include_router(user_router.router)
 @app.get("/api/health")
 async def health_check():
     return {"status": "ok"}
+
+# Prometheus 수집용 — /api 밖이라 Envoy가 외부에서 backend로 라우팅하지 않는다(/는 frontend).
+# 지표 정의: ai_engine/metrics.py. app.mount를 쓰면 /metrics → /metrics/ 307 리다이렉트가 생겨 라우트로 둔다.
+@app.get("/metrics", include_in_schema=False)
+def metrics():
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 @app.get("/")
 async def root():
