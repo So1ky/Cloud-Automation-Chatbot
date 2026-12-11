@@ -1,4 +1,4 @@
-"""실제 모델 호출이나 영구 DB 없이 SSE 전송 동작을 검증한다."""
+"""모델 호출 없이 SSE 전송을 검증하며 CHAT_TEST_DATABASE_URL로 DB를 선택할 수 있다."""
 import importlib
 import json
 import os
@@ -24,9 +24,15 @@ class ChatStreamTests(unittest.IsolatedAsyncioTestCase):
         ):
             self.router = importlib.import_module("backend.router.chat_router")
         from backend.database.config import Base, get_db
-        from backend.database.models import ChatHistory
+        from backend.database.models import ChatGenerationJob, ChatHistory
+        self.base = Base
+        self.job_model = ChatGenerationJob
         self.model = ChatHistory
-        self.engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        database_url = os.getenv("CHAT_TEST_DATABASE_URL")
+        if database_url:
+            self.engine = create_engine(database_url, pool_pre_ping=True)
+        else:
+            self.engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
         Base.metadata.create_all(self.engine)
         self.sessions = sessionmaker(bind=self.engine)
         self.app = FastAPI()
@@ -35,9 +41,11 @@ class ChatStreamTests(unittest.IsolatedAsyncioTestCase):
             with self.sessions() as session:
                 yield session
         self.app.dependency_overrides[get_db] = db
+        self.app.dependency_overrides[self.router.get_db] = db
         self.app.dependency_overrides[self.router.user_service.get_current_user_optional] = lambda: None
 
     async def asyncTearDown(self):
+        self.base.metadata.drop_all(self.engine)
         self.engine.dispose()
 
     async def request(self, fail_image=False, fail_save=False, fail_design=None):
