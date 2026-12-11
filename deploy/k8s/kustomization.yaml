@@ -10,6 +10,7 @@ resources:
   - efs-rag-assets.yaml
   - configmap.yaml
   - postgres.yaml
+  - migrate-job.yaml
   - backend.yaml
   - frontend.yaml
   - gateway.yaml

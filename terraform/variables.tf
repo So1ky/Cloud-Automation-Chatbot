@@ -37,9 +37,15 @@ variable "ami_id" {
 }
 
 variable "instance_type" {
-  description = "노드 인스턴스 타입 (2 vCPU / 4 GiB)"
+  description = "control-plane 인스턴스 타입 (2 vCPU / 4 GiB)"
   type        = string
   default     = "t3.medium"
+}
+
+variable "worker_instance_type" {
+  description = "워커 인스턴스 타입 (2 vCPU / 8 GiB) — backend replicas 2 수용"
+  type        = string
+  default     = "t3.large"
 }
 
 variable "k8s_minor_version" {
