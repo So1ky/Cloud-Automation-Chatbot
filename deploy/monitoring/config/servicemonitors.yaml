@@ -29,3 +29,20 @@ spec:
   endpoints:
     - port: http-metrics
       interval: 60s
+---
+# backend /metrics(포트명 http) — 파이프라인 단계 시간·Self-Healing 결과·LLM 호출/토큰(ai_engine/metrics.py).
+# replicas 2 → 파드별 타깃 2개, 쿼리는 sum으로 합산.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: backend
+spec:
+  namespaceSelector:
+    matchNames: [cac]
+  selector:
+    matchLabels:
+      app: backend
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 30s

@@ -3,11 +3,14 @@ kind: Service
 metadata:
   name: backend
   namespace: cac
+  labels:
+    app: backend  # ServiceMonitor(deploy/monitoring/config/servicemonitors.yaml)가 이 라벨로 선택
 spec:
   selector:
     app: backend
   ports:
-    - port: 8000
+    - name: http  # ServiceMonitor는 포트를 이름으로 지정
+      port: 8000
       targetPort: 8000
 ---
 apiVersion: apps/v1
