@@ -48,7 +48,9 @@ def run_migrations() -> None:
 # ─── 시작 시 ChromaDB 미리 로드 (첫 요청 지연 방지) ─────────────────────────
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    run_migrations()
+    # k8s(replicas 2)에서는 Argo CD Sync hook Job이 마이그레이션을 맡는다 — 파드끼리 경합 방지
+    if os.getenv("RUN_MIGRATIONS_ON_STARTUP", "true") == "true":
+        run_migrations()
 
     try:
         logger.info("ChromaDB warming up...")

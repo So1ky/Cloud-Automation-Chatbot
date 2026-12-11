@@ -15,14 +15,19 @@ kind: Deployment
 metadata:
   name: backend
   namespace: cac
+  annotations:
+    # migrate-job.yaml(wave 1)이 성공한 뒤 롤아웃
+    argocd.argoproj.io/sync-wave: "2"
 spec:
-  # 주의: 스케일아웃 전에 alembic 자동 마이그레이션 Job 분리 + chroma 동시 접근 문제 선결 필요
-  replicas: 1
-  # 워커(4GB)에 2Gi 파드 두 개를 동시에 둘 자리가 없어 RollingUpdate는 새 파드가 영원히 Pending
-  # (2026-10-28 실측: 모니터링 스택이 worker-2로 간 뒤 여유 메모리 1.4Gi).
-  # 구 파드를 먼저 내리고 올린다 — 배포당 ~2분 다운타임, replicas=1 전제.
+  # 마이그레이션은 Sync hook Job으로 분리됨(RUN_MIGRATIONS_ON_STARTUP=false) — 파드끼리 경합 없음
+  replicas: 2
+  # 한 번에 하나씩 교체(surge 0) — 워커에 세 번째 backend 파드 자리를 만들 필요가 없다.
+  # 교체 중에는 나머지 한 개가 요청을 받으므로 다운타임 없음 (2026-10-28~ Recreate 대체).
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   selector:
     matchLabels:
       app: backend
@@ -31,6 +36,18 @@ spec:
       labels:
         app: backend
     spec:
+      # 워커 2대에 하나씩 — 노드 1대 장애 시에도 챗 유지. required는 메모리 부족 시 Pending 위험이라 preferred.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: backend
+      # 진행 중인 SSE 챗(최대 ~7분)을 끝낼 시간. uvicorn은 SIGTERM 후 새 연결만 거부하고 진행 요청은 기다린다.
+      terminationGracePeriodSeconds: 600
       # 콜드 스타트 시 postgres(EBS 마운트가 CSI 드라이버 등록을 기다림)보다 먼저 뜨면
       # DB 연결 크래시 → CrashLoopBackOff 백오프로 회복이 수 분 늘어진다.
       # DB가 접속을 받을 때까지 여기서 대기해 크래시 카운트 자체를 만들지 않는다.
@@ -46,6 +63,11 @@ spec:
         - name: backend
           image: 509149464672.dkr.ecr.ap-northeast-2.amazonaws.com/cloud-automation-chatbot/backend:0.1.2
           imagePullPolicy: IfNotPresent
+          # 종료 신호 전 엔드포인트 제거가 Envoy에 전파될 시간 — 종료 직전 들어온 요청이 끊기지 않게
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "10"]
           ports:
             - containerPort: 8000
           envFrom:
@@ -69,10 +91,12 @@ spec:
           resources:
             requests:
               cpu: 500m
-              memory: 2Gi
+              # 2026-12-12 실측 피크 1,490Mi(동영상 플랫폼 챗, terraform/infracost 하위 프로세스 포함)
+              # — requests를 피크 미만으로 잡으면 노드 압박 시 처리 중인 파드가 축출 1순위가 된다
+              memory: 1536Mi
             limits:
-              # 워커 노드가 4GB(t3.medium)라 4Gi limit은 감당 불가 — 실측 사용량 1.10GiB
-              memory: 2Gi
+              # 워커 t3.large(8GB). 한 파드에 무거운 챗이 겹쳐도 OOMKill로 진행 중 챗이 전부 끊기지 않게 여유
+              memory: 3Gi
           # warmup(Chroma+BM25+CrossEncoder)에 1~2분 걸리므로 최대 5분 대기
           startupProbe:
             httpGet:
