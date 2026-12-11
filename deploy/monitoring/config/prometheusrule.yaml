@@ -8,14 +8,16 @@ spec:
     - name: cac.node
       rules:
         - alert: NodeMemoryLow
-          # 절대값 임계: control-plane이 모니터링 스택을 일부러 떠안아 available이 ~500MB로 운영되므로,
-          # 비율 15%(t3.medium 기준 ~580MB)는 상시 firing 된다.
-          expr: node_memory_MemAvailable_bytes < 300 * 1024 * 1024
+          # 남은 메모리 10% 미만(= 90% 이상 사용) — cp(3.8Gi) 383Mi, 워커 t3.large(7.6Gi) 781Mi.
+          # 워커 기준: backend 챗 1회가 ~530Mi(유휴 959Mi→피크 1,490Mi) 더 쓰므로 781Mi는 챗 한 번 남은 여유.
+          # 이전 300MiB 절대값은 cp가 모니터링을 떠안던 시절 기준(2026-10-27 worker-2로 이전 후 무의미).
+          # 2026-12-12 기준 7일 최저치: cp 1,082Mi, 워커 1,325Mi·1,705Mi.
+          expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.10
           for: 10m
           labels:
             severity: critical
           annotations:
-            summary: "노드 {{ $labels.instance }} available 메모리 {{ $value | humanize1024 }}B (임계 300MiB)"
+            summary: "노드 {{ $labels.instance }} 남은 메모리 {{ $value | humanizePercentage }} (임계 10%)"
         - alert: PVCAlmostFull
           expr: kubelet_volume_stats_used_bytes / kubelet_volume_stats_capacity_bytes > 0.85
           for: 10m
