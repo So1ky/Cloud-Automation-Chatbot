@@ -5,7 +5,7 @@ import ChatArea from "@/components/ChatArea";
 import AuthModal from "@/components/AuthModal";
 import ToastContainer, { ToastItem, ToastType } from "@/components/Toast";
 import { apiFetch, toUserMessage, ApiError } from "@/lib/api";
-import { streamChat } from "@/lib/sse";
+import { streamChat, waitForChatJob } from "@/lib/sse";
 
 export interface CostEstimate {
   skipped?: boolean;
@@ -80,6 +80,7 @@ export default function Home() {
   const toastId = useRef(0);
   // 마지막 요구사항 (전송 실패 시 재시도용)
   const lastRequirement = useRef<string>("");
+  const retryRequestId = useRef<string | null>(null);
 
   const dismissToast = (id: number) =>
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -190,7 +191,7 @@ export default function Home() {
   }, []);
 
   // 실제 요구사항 전송 (신규 전송 + 재시도 공용)
-  const sendRequirement = async (requirement: string) => {
+  const sendRequirement = async (requirement: string, retryId?: string) => {
     const text = requirement.trim();
     if (!text || activeRequest.current || isHistoryLoading) return;
 
@@ -210,6 +211,7 @@ export default function Home() {
     const controller = new AbortController();
     activeRequest.current = controller;
     setProgressMessage("요청 준비 중");
+    const requestId = retryId || crypto.randomUUID();
     const botId = `${userMessage.id}-bot`;
     const updateBot = (patch: Partial<Message>) => {
       setMessages((prev) => {
@@ -220,7 +222,7 @@ export default function Home() {
       });
     };
     try {
-      await streamChat({ requirements: text, conversation_id: selectedConversationId }, (event, data) => {
+      await streamChat({ requirements: text, conversation_id: selectedConversationId, request_id: requestId }, (event, data) => {
         if (event === "progress") setProgressMessage(String(data.message));
         if (event === "done") {
           updateBot({
@@ -234,11 +236,40 @@ export default function Home() {
           if (data.warning) pushToast(String(data.warning));
         }
       }, controller.signal);
+      retryRequestId.current = null;
       if (currentUser) await loadChatHistory();
     } catch (error) {
       console.error("Error:", error);
+      let displayError: unknown = error;
+      if (error instanceof ApiError && (error.kind === "network" || error.kind === "timeout")) {
+        try {
+          const recovered = await waitForChatJob(requestId, setProgressMessage);
+          if (recovered) {
+            updateBot({
+              text: String(recovered.message || "생성이 완료되었습니다."),
+              imageUrl: (recovered.image_url as string | null) || undefined,
+              terraformCode: recovered.terraform_code as Record<string, string>,
+              validationSummary: recovered.validation_summary as string,
+              costEstimate: recovered.cost_estimate as CostEstimate | undefined,
+            });
+            if (typeof recovered.conversation_id === "number")
+              setSelectedConversationId(recovered.conversation_id);
+            retryRequestId.current = null;
+            if (currentUser) await loadChatHistory();
+            return;
+          }
+        } catch (recoveryError) {
+          displayError = recoveryError;
+          retryRequestId.current =
+            recoveryError instanceof ApiError && recoveryError.kind === "timeout"
+              ? requestId
+              : null;
+        }
+      } else {
+        retryRequestId.current = null;
+      }
       updateBot({
-        text: toUserMessage(error, "생성 중 오류가 발생했습니다."),
+        text: toUserMessage(displayError, "생성 중 오류가 발생했습니다."),
         isError: true,
       });
     } finally {
@@ -256,7 +287,11 @@ export default function Home() {
   };
 
   const handleRetry = () => {
-    if (lastRequirement.current) sendRequirement(lastRequirement.current);
+    if (lastRequirement.current) {
+      const requestId = retryRequestId.current || undefined;
+      retryRequestId.current = null;
+      sendRequirement(lastRequirement.current, requestId);
+    }
   };
 
   const handleLoginSuccess = (emailStr: string) => {
