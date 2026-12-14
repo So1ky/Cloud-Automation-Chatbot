@@ -21,6 +21,7 @@ import re
 from typing import List, Literal, Optional
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.runnables.config import ContextThreadPoolExecutor
 from openai import APIConnectionError, APITimeoutError, RateLimitError
 from pydantic import BaseModel, Field
 
@@ -185,6 +186,27 @@ def _build_feedback(syntax: dict, llm_issues: List[dict], fix_target: str) -> st
     return "\n".join(lines)
 
 
+def _run_cost_analysis(terraform_files: dict, user_requirements: str) -> dict:
+    """Infracost 비용 분석 + FinOps 권장사항 번역. 통과/실패 판정에는 미반영 — 리포트 용도."""
+    # 요구사항에 서비스 규모가 있으면 사용량 가정을 만들어 사용량 과금 리소스 비용에 반영
+    monthly_users = extract_monthly_users(user_requirements)
+    usage, usage_notes = build_usage(terraform_files, monthly_users) if monthly_users else ({}, [])
+    cost = run_infracost(terraform_files, usage or None)
+    cost["usage_assumptions"] = (
+        {"monthly_active_users": monthly_users, "notes": usage_notes}
+        if usage and not cost["skipped"] else None
+    )
+    cost["usage_based_only"] = False
+    if not cost["skipped"]:
+        _translate_finops_messages(cost.get("finops_issues") or [])
+        try:
+            # 추정 없이 총액이 1달러 미만 = 사실상 사용량 과금 리소스뿐(서버리스). "0달러"로 오해하지 않게 표시
+            cost["usage_based_only"] = not usage and float(cost["total_monthly_cost"]) < 1.0
+        except (TypeError, ValueError):
+            pass
+    return cost
+
+
 def verify_node(state: GraphState) -> dict:
     """LangGraph 노드: 3단계 검증 실행 → validation_report / fix_target / feedback 갱신."""
     yaml_output = state.get("yaml_output", "")
@@ -211,9 +233,23 @@ def verify_node(state: GraphState) -> dict:
         _print_issues(hcl_issues)
         code_issues = code_issues + hcl_issues
 
+    # 1~4는 서로의 결과를 쓰지 않으므로 동시에 실행한다 (verify 시간 = 합 → 가장 긴 것).
+    # 로그는 결과를 모은 뒤 기존 순서대로 출력해 섞이지 않게 한다.
+    # ContextThreadPoolExecutor: LangChain 실행 컨텍스트(contextvars)를 자식 스레드로 복사
+    print("[검증 에이전트] validate·LLM 분석 2종·Infracost 동시 실행 중...")
+    with ContextThreadPoolExecutor(max_workers=4) as pool:
+        syntax_future = pool.submit(run_terraform_validate, terraform_files)
+        security_future = pool.submit(_run_llm_analysis, yaml_output, terraform_files)
+        optimization_future = pool.submit(
+            _run_optimization_analysis, user_requirements, yaml_output, terraform_files
+        )
+        cost_future = pool.submit(_run_cost_analysis, terraform_files, user_requirements)
+    syntax = syntax_future.result()
+    security = security_future.result()
+    optimization = optimization_future.result()
+    cost = cost_future.result()
+
     # 1. terraform validate (문법 검증)
-    print("[검증 에이전트] terraform validate 실행 중...")
-    syntax = run_terraform_validate(terraform_files)
     if syntax["skipped"]:
         print(f"[검증 에이전트] validate 건너뜀: {syntax['reason']}")
     elif syntax["passed"]:
@@ -227,8 +263,6 @@ def verify_node(state: GraphState) -> dict:
             print(f"  - {err.get('summary', '')}{loc}{detail}")
 
     # 2. LLM 보안/모범사례 분석
-    print("[검증 에이전트] LLM 보안/모범사례 분석 중...")
-    security = _run_llm_analysis(yaml_output, terraform_files)
     critical_issues = [i for i in security["issues"] if i["severity"] == "critical"]
     if security["skipped"]:
         print(f"[검증 에이전트] LLM 분석 건너뜀: {security['reason']}")
@@ -237,8 +271,6 @@ def verify_node(state: GraphState) -> dict:
         _print_issues(security["issues"])
 
     # 3. 요구사항 대비 최적화 분석 (오버스펙 / 더 싼 대안)
-    print("[검증 에이전트] 요구사항 대비 최적화 분석 중...")
-    optimization = _run_optimization_analysis(user_requirements, yaml_output, terraform_files)
     optimization_criticals = [i for i in optimization["issues"] if i["severity"] == "critical"]
     if optimization["skipped"]:
         print(f"[검증 에이전트] 최적화 분석 건너뜀: {optimization['reason']}")
@@ -248,31 +280,19 @@ def verify_node(state: GraphState) -> dict:
         _print_issues(optimization["issues"])
 
     # 4. Infracost 비용 분석 (통과/실패 판정에는 미반영 — 리포트 용도)
-    print("[검증 에이전트] Infracost 비용 분석 중...")
-    # 요구사항에 서비스 규모가 있으면 사용량 가정을 만들어 사용량 과금 리소스 비용에 반영
-    monthly_users = extract_monthly_users(user_requirements)
-    usage, usage_notes = build_usage(terraform_files, monthly_users) if monthly_users else ({}, [])
-    cost = run_infracost(terraform_files, usage or None)
-    cost["usage_assumptions"] = (
-        {"monthly_active_users": monthly_users, "notes": usage_notes}
-        if usage and not cost["skipped"] else None
-    )
-    cost["usage_based_only"] = False
     if cost["skipped"]:
         print(f"[검증 에이전트] Infracost 건너뜀: {cost['reason']}")
     else:
-        _translate_finops_messages(cost.get("finops_issues") or [])
         try:
-            total = float(cost["total_monthly_cost"])
-            monthly = f"{total:,.2f}"
-            # 추정 없이 총액이 1달러 미만 = 사실상 사용량 과금 리소스뿐(서버리스). "0달러"로 오해하지 않게 표시
-            cost["usage_based_only"] = not usage and total < 1.0
+            monthly = f"{float(cost['total_monthly_cost']):,.2f}"
         except (TypeError, ValueError):
             monthly = str(cost["total_monthly_cost"])
         print(f"[검증 에이전트] 월간 예상 비용: {monthly} {cost['currency']} "
               f"(비용 최적화 제안 {len(cost.get('finops_issues', []))}건)")
-        if usage:
-            print(f"[검증 에이전트] 사용량 추정 기준: 월 {monthly_users:,}명, {', '.join(usage_notes)}")
+        assumptions = cost["usage_assumptions"]
+        if assumptions:
+            print(f"[검증 에이전트] 사용량 추정 기준: 월 {assumptions['monthly_active_users']:,}명, "
+                  f"{', '.join(assumptions['notes'])}")
 
     # ─── 통과 판정 및 Self-Healing 라우팅 ───────────────────────────────
     # 수렴 보장 원칙:
