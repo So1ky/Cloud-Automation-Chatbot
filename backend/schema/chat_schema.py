@@ -1,12 +1,14 @@
 from datetime import datetime
 from typing import Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 class ChatRequest(BaseModel):
     requirements: str
     # 있으면 해당 대화에 이어붙이는 후속 턴 (이전 설계를 문맥으로 반영)
     conversation_id: Optional[int] = None
+    # 재전송 시 같은 생성 작업을 식별하는 클라이언트 키
+    request_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
 
 class ChatResponse(BaseModel):
     status: str
@@ -40,6 +42,21 @@ class ChatHistoryResponse(BaseModel):
     validation_summary: Optional[str] = None
     cost_estimate: Optional[dict] = None
     created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class ChatGenerationJobResponse(BaseModel):
+    id: str
+    status: str
+    stage: str
+    message: str
+    chat_id: Optional[int] = None
+    result: Optional[dict] = None
+    error_status: Optional[int] = None
+    created_at: datetime
+    updated_at: datetime
 
     class Config:
         from_attributes = True

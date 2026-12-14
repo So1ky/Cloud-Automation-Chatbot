@@ -48,7 +48,11 @@ def run_terraform_validate(terraform_files: dict) -> dict:
                 "passed": False, "errors": [], "warnings": []}
 
     _PLUGIN_CACHE_DIR.mkdir(exist_ok=True)
-    env = {**os.environ, "TF_PLUGIN_CACHE_DIR": str(_PLUGIN_CACHE_DIR), "TF_IN_AUTOMATION": "1"}
+    # 매번 빈 임시 폴더라 lock 파일이 없고, Terraform 1.4+는 lock 파일이 없으면 체크섬 기록을 위해
+    # 캐시를 무시하고 provider(AWS ~680MB)를 다시 받는다(init ~36초). validate 전용 임시 폴더라
+    # lock 파일 검증을 건너뛰어도 잃는 것이 없으므로 캐시 링크를 허용한다(init ~1초).
+    env = {**os.environ, "TF_PLUGIN_CACHE_DIR": str(_PLUGIN_CACHE_DIR), "TF_IN_AUTOMATION": "1",
+           "TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE": "true"}
 
     with tempfile.TemporaryDirectory(prefix="tf_validate_") as tmp:
         tmp_path = Path(tmp)

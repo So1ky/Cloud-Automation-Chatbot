@@ -22,6 +22,23 @@ class ChatHistory(Base):
     created_at = Column(DateTime, nullable=False, default=datetime.now)
 
 
+class ChatGenerationJob(Base):
+    __tablename__ = "chat_generation_job"
+
+    id = Column(String(36), primary_key=True)
+    idempotency_key = Column(String(128), nullable=False, unique=True, index=True)
+    user_id = Column(Integer, ForeignKey("user.id"), nullable=True, index=True)
+    requirements = Column(Text, nullable=False)
+    conversation_id = Column(Integer, nullable=True)
+    status = Column(String(20), nullable=False, index=True)
+    stage = Column(String(40), nullable=False)
+    message = Column(Text, nullable=False)
+    chat_id = Column(Integer, ForeignKey("chat_history.id"), nullable=True)
+    error_status = Column(Integer, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.now)
+    updated_at = Column(DateTime, nullable=False, default=datetime.now, onupdate=datetime.now)
+
+
 class User(Base):
     __tablename__ = "user"
 
