@@ -531,14 +531,16 @@ def convert_to_diagram_yaml(arch: dict) -> dict:
                 (ch for ch in subnet_children.values() if lb in ch and target in ch),
                 None,
             )
+            # 화살표 끝은 ASG 그룹이 아니라 안쪽 컴퓨팅 아이콘 — ASG 점선 테두리는 축소 시
+            # 안 보여서 화살표가 허공에서 끊긴 것처럼 보인다
             if same_subnet is not None:
                 lb_is_right = same_subnet.index(lb) > same_subnet.index(target)
                 links.append({"Source": lb, "SourcePosition": "W" if lb_is_right else "E",
-                              "Target": target, "TargetPosition": "E" if lb_is_right else "W",
+                              "Target": comp, "TargetPosition": "E" if lb_is_right else "W",
                               "TargetArrowHead": arrow})
             else:
                 links.append({"Source": lb, "SourcePosition": "S",
-                              "Target": target, "TargetPosition": "N",
+                              "Target": comp, "TargetPosition": "N",
                               "TargetArrowHead": arrow})
 
     # Streaming → Compute (Kinesis/SQS → Lambda)
