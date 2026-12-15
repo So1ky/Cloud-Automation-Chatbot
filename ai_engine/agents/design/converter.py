@@ -667,6 +667,10 @@ def convert_to_diagram_yaml(arch: dict) -> dict:
             "Resources": resources,
         }
     }
+    # 직선 화살표는 박스·서브넷을 비스듬히 가로질러 읽기 어려움 → 직각으로 꺾이는 경로 사용
+    # (awsdac v0.23+ 지원, 대문자 "Orthogonal"은 unknown link type 에러)
+    for link in links:
+        link["Type"] = "orthogonal"
     if links:
         diagram["Diagram"]["Links"] = links
 
